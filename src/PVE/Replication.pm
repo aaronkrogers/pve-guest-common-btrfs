@@ -25,6 +25,27 @@ sub get_log_time {
     return strftime("%F %H:%M:%S", localtime);
 }
 
+sub checkpoint_snapshots {
+    my ($checkpoint) = @_;
+
+    $checkpoint //= {};
+
+    my %snapshots = map {
+        defined($_) && defined($_->{snapshot}) ? ($_->{snapshot} => 1) : ()
+    } $checkpoint->{committed}, $checkpoint->{pending};
+
+    return [sort keys %snapshots];
+}
+
+sub verify_replication_snapshot {
+    my ($snapshots, $volids, $snapshot) = @_;
+
+    for my $volid (@$volids) {
+        die "required replication snapshot '$snapshot' is missing on volume '$volid'\n"
+            if !$snapshots->{$volid} || !$snapshots->{$volid}->{$snapshot};
+    }
+}
+
 # Find common base replication snapshot, available on local and remote side.
 # Note: this also removes stale replication snapshots
 sub find_common_replication_snapshot {
@@ -37,6 +58,7 @@ sub find_common_replication_snapshot {
         $storeid_list,
         $last_sync,
         $guest_conf,
+        $checkpoint,
         $logfunc,
     ) = @_;
 
@@ -45,8 +67,10 @@ sub find_common_replication_snapshot {
 
     my $last_sync_snapname = PVE::ReplicationState::replication_snapshot_name($jobid, $last_sync);
 
-    my $local_snapshots =
-        prepare($storecfg, $volumes, $jobid, $last_sync, $parent_snapname, $logfunc);
+    my $protected_snapshots = checkpoint_snapshots($checkpoint);
+    my $local_snapshots = prepare(
+        $storecfg, $volumes, $jobid, $last_sync, $parent_snapname, $logfunc, $protected_snapshots,
+    );
 
     # prepare remote side
     my $remote_snapshots = remote_prepare_local_job(
@@ -59,6 +83,7 @@ sub find_common_replication_snapshot {
         $parent_snapname,
         0,
         $logfunc,
+        $protected_snapshots,
     );
 
     my $base_snapshots = {};
@@ -128,6 +153,7 @@ sub remote_prepare_local_job {
         $parent_snapname,
         $force,
         $logfunc,
+        $protected_snapshots,
     ) = @_;
 
     my $ssh_cmd = PVE::SSHInfo::ssh_info_to_command($ssh_info);
@@ -138,6 +164,8 @@ sub remote_prepare_local_job {
     push @$cmd, '--parent_snapname', $parent_snapname
         if $parent_snapname;
     push @$cmd, '--force' if $force;
+    push @$cmd, '--protected-snapshots', join(',', @$protected_snapshots)
+        if $protected_snapshots && scalar(@$protected_snapshots);
     push @$cmd, '--';
     push @$cmd, @$volumes if scalar(@$volumes);
 
@@ -167,10 +195,17 @@ sub remote_prepare_local_job {
 }
 
 sub remote_finalize_local_job {
-    my ($ssh_info, $jobid, $vmid, $volumes, $last_sync, $logfunc) = @_;
+    my (
+        $ssh_info, $jobid, $vmid, $volumes, $last_sync, $logfunc, $protected_snapshots,
+        $required_snapshot,
+    ) = @_;
 
     my $ssh_cmd = PVE::SSHInfo::ssh_info_to_command($ssh_info);
-    my $cmd = ['pvesr', 'finalize-local-job', $jobid, '--last_sync', $last_sync, '--', @$volumes];
+    my $cmd = ['pvesr', 'finalize-local-job', $jobid, '--last_sync', $last_sync];
+    push @$cmd, '--protected-snapshots', join(',', @$protected_snapshots)
+        if $protected_snapshots && scalar(@$protected_snapshots);
+    push @$cmd, '--required-snapshot', $required_snapshot if defined($required_snapshot);
+    push @$cmd, '--', @$volumes;
 
     my $logger = sub {
         my $line = shift;
@@ -187,11 +222,13 @@ sub remote_finalize_local_job {
 
 # Finds all local snapshots and removes replication snapshots not matching $last_sync after checking
 # that it is present. Use last_sync=0 (or undef) to prevent removal (useful if VM was stolen). Use
-# last_sync=1 to remove all replication snapshots (limited to job if specified).
+# last_sync=1 to remove all replication snapshots (limited to job if specified), except protected ones.
 sub prepare {
-    my ($storecfg, $volids, $jobid, $last_sync, $parent_snapname, $logfunc) = @_;
+    my ($storecfg, $volids, $jobid, $last_sync, $parent_snapname, $logfunc, $protected_snapshots) =
+        @_;
 
     $last_sync //= 0;
+    my %protected = map { $_ => 1 } @{ $protected_snapshots // [] };
 
     my ($prefix, $snapname);
 
@@ -218,6 +255,7 @@ sub prepare {
 
             return 0 if defined($snapname) && $snap eq $snapname;
             return 0 if defined($parent_snapname) && $snap eq $parent_snapname;
+            return 0 if $protected{$snap};
             return $snap =~ m/^\Q$prefix\E/;
         };
 
@@ -251,13 +289,79 @@ sub prepare {
     return wantarray ? ($local_snapshots, $cleaned_replicated_volumes) : $local_snapshots;
 }
 
+sub btrfs_replication_snapshot_plan {
+    my ($snapshot_info, $base_snapshot, $sync_snapname, $guest_snapshots, $checkpoint) = @_;
+
+    my %wanted;
+    for my $snapshot (@$guest_snapshots) {
+        $wanted{$snapshot} = 1 if $snapshot_info->{$snapshot};
+    }
+    for my $snapshot (@{ checkpoint_snapshots($checkpoint) }) {
+        $wanted{$snapshot} = 1 if $snapshot_info->{$snapshot};
+    }
+    $wanted{$base_snapshot} = 1 if defined($base_snapshot) && $snapshot_info->{$base_snapshot};
+    $wanted{$sync_snapname} = 1 if $snapshot_info->{$sync_snapname};
+
+    die "source snapshot '$sync_snapname' is missing\n" if !$snapshot_info->{$sync_snapname};
+
+    my $base_id;
+    if (defined($base_snapshot)) {
+        my $base_info = $snapshot_info->{$base_snapshot};
+        die "base snapshot '$base_snapshot' is missing\n" if !$base_info;
+        $base_id = $base_info->{subvolume_id};
+        die "base snapshot '$base_snapshot' has no BTRFS subvolume ID\n"
+            if !defined($base_id);
+    }
+
+    my @snapshots = sort {
+        ($snapshot_info->{$a}->{subvolume_id} // 0)
+            <=> ($snapshot_info->{$b}->{subvolume_id} // 0)
+            || $a cmp $b
+    } grep {
+        !defined($base_id) || ($snapshot_info->{$_}->{subvolume_id} // 0) > $base_id
+    } keys %wanted;
+
+    return (\@snapshots, [sort keys %wanted]);
+}
+
 sub replicate_volume {
-    my ($ssh_info, $storecfg, $volid, $base_snapshot, $sync_snapname, $rate, $insecure, $logfunc) =
-        @_;
+    my (
+        $ssh_info, $storecfg, $volid, $base_snapshot, $sync_snapname, $rate, $insecure,
+        $guest_snapshots, $checkpoint, $logfunc,
+    ) = @_;
 
     my ($storeid, $volname) = PVE::Storage::parse_volume_id($volid);
 
     my $ratelimit_bps = $rate ? int(1000000 * $rate) : undef;
+
+    my $scfg = PVE::Storage::storage_config($storecfg, $storeid);
+    if ($scfg->{type} eq 'btrfs') {
+        my $snapshot_info = PVE::Storage::volume_snapshot_info($storecfg, $volid);
+        my ($snapshots, $source_snapshots) = btrfs_replication_snapshot_plan(
+            $snapshot_info, $base_snapshot, $sync_snapname, $guest_snapshots, $checkpoint,
+        );
+
+        my $transfer_base = $base_snapshot;
+        for my $snapshot (@$snapshots) {
+            $logfunc->(
+                "BTRFS snapshot sync '$volid' ("
+                    . (defined($transfer_base) ? "$transfer_base => " : 'full => ')
+                    . "$snapshot)",
+            );
+            my $opts = {
+                target_volname => $volname,
+                base_snapshot => $transfer_base,
+                snapshot => $snapshot,
+                ratelimit_bps => $ratelimit_bps,
+                insecure => $insecure,
+                source_snapshots => $source_snapshots,
+            };
+            PVE::Storage::storage_migrate($storecfg, $volid, $ssh_info, $storeid, $opts, $logfunc);
+            $transfer_base = $snapshot;
+        }
+
+        return;
+    }
 
     my $opts = {
         'target_volname' => $volname,
@@ -362,6 +466,15 @@ sub replicate {
             );
 
         }
+        my $checkpoint = PVE::ReplicationState::read_vm_checkpoint($vmid);
+        my ($prefix) = PVE::ReplicationState::replication_snapshot_name($jobid, 0);
+        for my $key (qw(committed pending)) {
+            delete $checkpoint->{$key}
+                if $checkpoint->{$key}
+                && $checkpoint->{$key}->{snapshot} =~ m/^\Q$prefix\E/;
+        }
+        PVE::ReplicationState::write_vm_checkpoint($vmid, $checkpoint);
+
         # remove all local replication snapshots (lastsync => 0)
         prepare($storecfg, $sorted_volids, $jobid, 1, undef, $logfunc);
 
@@ -373,6 +486,7 @@ sub replicate {
 
     my $ssh_info = PVE::SSHInfo::get_ssh_info($jobcfg->{target}, $replication_network);
 
+    my $checkpoint = PVE::ReplicationState::read_vm_checkpoint($vmid);
     my ($base_snapshots, $local_snapshots, $last_sync_snapname) = find_common_replication_snapshot(
         $ssh_info,
         $jobid,
@@ -382,6 +496,7 @@ sub replicate {
         $state->{storeid_list},
         $last_sync,
         $conf,
+        $checkpoint,
         $logfunc,
     );
 
@@ -417,10 +532,12 @@ sub replicate {
         $guest_class->__snapshot_freeze($vmid, 1);
     }
 
+    my %protected;
     my $cleanup_local_snapshots = sub {
-        my ($volid_hash, $snapname) = @_;
+        my ($volid_hash, $snapname, $force) = @_;
         foreach my $volid (sort keys %$volid_hash) {
             next if !$volid_hash->{$volid}->{$snapname};
+            next if !$force && $protected{$snapname};
             $logfunc->("delete previous replication snapshot '$snapname' on $volid");
             eval { PVE::Storage::volume_snapshot_delete($storecfg, $volid, $snapname); };
             warn $@ if $@;
@@ -428,9 +545,41 @@ sub replicate {
     };
 
     if ($err) {
-        $cleanup_local_snapshots->($replicate_snapshots, $sync_snapname); # try to cleanup
+        $cleanup_local_snapshots->($replicate_snapshots, $sync_snapname, 1); # try to cleanup
         die $err;
     }
+
+    my $checkpoint_created = 0;
+    my $pending_valid = $checkpoint->{pending} ? 1 : 0;
+    if ($pending_valid) {
+        for my $volid (@$sorted_volids) {
+            my $info = PVE::Storage::volume_snapshot_info($storecfg, $volid);
+            $pending_valid = 0 if !$info->{ $checkpoint->{pending}->{snapshot} };
+        }
+    }
+    if (!$pending_valid) {
+        my $generation = int($start_time);
+        for my $existing ($checkpoint->{committed}, $checkpoint->{pending}) {
+            next if !$existing || !defined($existing->{generation});
+            $generation = $existing->{generation} + 1
+                if $existing->{generation} >= $generation;
+        }
+        $checkpoint->{pending} = {
+            snapshot => $sync_snapname,
+            generation => $generation,
+        };
+        eval { PVE::ReplicationState::write_vm_checkpoint($vmid, $checkpoint); };
+        if (my $checkpoint_err = $@) {
+            $cleanup_local_snapshots->($replicate_snapshots, $sync_snapname, 1);
+            die $checkpoint_err;
+        }
+        $checkpoint_created = 1;
+        $logfunc->("created pending shared checkpoint '$sync_snapname' generation $generation");
+    }
+
+    %protected = map { $_ => 1 } @{ checkpoint_snapshots($checkpoint) };
+    my @guest_snapshots = keys %{ $conf->{snapshots} // {} };
+    push @guest_snapshots, $conf->{parent} if defined($conf->{parent});
 
     eval {
 
@@ -458,17 +607,39 @@ sub replicate {
                 $sync_snapname,
                 $rate,
                 $insecure,
+                \@guest_snapshots,
+                $checkpoint,
                 $logfunc,
             );
         }
     };
 
     if ($err = $@) {
-        $cleanup_local_snapshots->($replicate_snapshots, $sync_snapname); # try to cleanup
+        $cleanup_local_snapshots->($replicate_snapshots, $sync_snapname, 1); # try to cleanup
+        if ($checkpoint_created) {
+            delete $checkpoint->{pending};
+            PVE::ReplicationState::write_vm_checkpoint($vmid, $checkpoint);
+        }
         # we do not cleanup the remote side here - this is done in
         # next run of prepare_local_job
         die $err;
     }
+
+    my $pending = $checkpoint->{pending};
+
+    remote_finalize_local_job(
+        $ssh_info,
+        $jobid,
+        $vmid,
+        $sorted_volids,
+        $start_time,
+        $logfunc,
+        [sort keys %protected],
+        $pending->{snapshot},
+    );
+
+    PVE::ReplicationState::record_checkpoint_ack($jobcfg, $state, $pending->{generation});
+    $logfunc->("target acknowledged shared checkpoint generation $pending->{generation}");
 
     # Ensure that new sync is recorded before removing old replication snapshots.
     PVE::ReplicationState::record_sync_end($jobcfg, $state, $start_time);
@@ -476,19 +647,56 @@ sub replicate {
     # remove old snapshots because they are no longer needed
     $cleanup_local_snapshots->($local_snapshots, $last_sync_snapname);
 
-    eval {
-        remote_finalize_local_job(
-            $ssh_info, $jobid, $vmid, $sorted_volids, $start_time, $logfunc,
-        );
-    };
+    my $replication_cfg = PVE::ReplicationConfig->new();
+    my @target_ids = map {
+        my $target_job = $_;
+        my $target_plugin = PVE::ReplicationConfig->lookup($target_job->{type});
+        $target_plugin->get_unique_target_id($target_job);
+    } grep {
+        $_->{guest} == $vmid
+            && $_->{type} eq 'local'
+            && !$_->{disable}
+            && !$_->{remove_job}
+            && $_->{target} ne $local_node
+    } values %{ $replication_cfg->{ids} };
 
-    # old snapshots will removed by next run from prepare_local_job.
-    if ($err = $@) {
-        # warn is for syslog/journal.
-        warn $err;
+    my $commit = PVE::ReplicationState::commit_vm_checkpoint_if_complete(
+        $vmid,
+        \@target_ids,
+        $pending->{generation},
+    );
+    $logfunc->("shared checkpoint '" . $commit->{current}->{snapshot} . "' committed") if $commit;
+    if ($commit && $commit->{previous}) {
+        my $old_snapshot = $commit->{previous}->{snapshot};
+        my $stateobj = PVE::ReplicationState::read_state();
+        my $inactive_job_uses_snapshot = 0;
+        for my $target_jobid (keys %{ $replication_cfg->{ids} }) {
+            my $target_job = $replication_cfg->{ids}->{$target_jobid};
+            next if $target_job->{guest} != $vmid || $target_job->{type} ne 'local';
+            next if !$target_job->{disable} && !$target_job->{remove_job};
+            my $target_plugin = PVE::ReplicationConfig->lookup($target_job->{type});
+            my $target_id = $target_plugin->get_unique_target_id($target_job);
+            my $target_state = $stateobj->{$vmid} ? $stateobj->{$vmid}->{$target_id} : undef;
+            next if !$target_state || !$target_state->{last_sync};
+            my $target_snapshot = PVE::ReplicationState::replication_snapshot_name(
+                $target_jobid, $target_state->{last_sync},
+            );
+            $inactive_job_uses_snapshot = 1 if $target_snapshot eq $old_snapshot;
+        }
 
-        # logfunc will written in replication log.
-        $logfunc->("delete stale replication snapshot error: $err");
+        if (!$inactive_job_uses_snapshot) {
+            for my $volid (@$sorted_volids) {
+                my $info = PVE::Storage::volume_snapshot_info($storecfg, $volid);
+                next if !$info->{$old_snapshot};
+                eval { PVE::Storage::volume_snapshot_delete($storecfg, $volid, $old_snapshot); };
+                if (my $delete_err = $@) {
+                    warn $delete_err;
+                    $logfunc->("delete obsolete checkpoint '$old_snapshot' error: $delete_err");
+                }
+            }
+        } else {
+            $logfunc->("keeping old checkpoint '$old_snapshot' for a disabled target");
+        }
     }
 
     return $volumes;

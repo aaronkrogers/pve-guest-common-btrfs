@@ -10,6 +10,26 @@ use Test::More;
 
 use PVE::StorageTunnel;
 
+my $snapshot_info = {
+    later => { subvolume_id => 30 },
+    earlier => { subvolume_id => 10 },
+    middle => { subvolume_id => 20 },
+};
+is_deeply(
+    PVE::StorageTunnel::btrfs_migration_snapshot_plan($snapshot_info),
+    [
+        { snapshot => 'earlier', base_snapshot => undef },
+        { snapshot => 'middle', base_snapshot => 'earlier' },
+        { snapshot => 'later', base_snapshot => 'middle' },
+        { snapshot => '__migration__', base_snapshot => 'later' },
+    ],
+    'BTRFS migration snapshots form an ordered incremental chain',
+);
+my $invalid_snapshot_info = { invalid => {} };
+my $plan_ok = eval { PVE::StorageTunnel::btrfs_migration_snapshot_plan($invalid_snapshot_info); 1 };
+ok(!$plan_ok, 'BTRFS migration refuses snapshots without subvolume IDs');
+like($@, qr/BTRFS snapshot 'invalid' has no subvolume ID/);
+
 my $volid = 'local:100/vm-100-disk-0.raw';
 
 my $storage_module = Test::MockModule->new('PVE::Storage');

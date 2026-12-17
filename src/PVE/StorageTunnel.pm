@@ -3,6 +3,7 @@ package PVE::StorageTunnel;
 use strict;
 use warnings;
 
+use Digest::SHA qw(sha256_hex);
 use IO::Socket::UNIX;
 use POSIX qw(WNOHANG);
 use Socket qw(SOCK_STREAM);
@@ -13,6 +14,32 @@ use PVE::Storage;
 use PVE::Storage::Common; # for pve-storage-image-format standard option
 use PVE::Tools;
 use PVE::Tunnel;
+
+sub btrfs_migration_snapshot_plan {
+    my ($snapshot_info) = @_;
+
+    for my $snapshot (keys $snapshot_info->%*) {
+        die "BTRFS snapshot '$snapshot' has no subvolume ID\n"
+            if !defined($snapshot_info->{$snapshot}->{subvolume_id});
+    }
+
+    return [] if !keys $snapshot_info->%*;
+
+    my @snapshots = sort {
+        $snapshot_info->{$a}->{subvolume_id} <=> $snapshot_info->{$b}->{subvolume_id}
+            || $a cmp $b
+    } keys $snapshot_info->%*;
+    push @snapshots, '__migration__';
+
+    my $base_snapshot;
+    my @plan;
+    for my $snapshot (@snapshots) {
+        push @plan, { snapshot => $snapshot, base_snapshot => $base_snapshot };
+        $base_snapshot = $snapshot;
+    }
+
+    return \@plan;
+}
 
 sub storage_migrate {
     my ($tunnel, $storecfg, $volid, $local_vmid, $remote_vmid, $opts, $log) = @_;
@@ -28,6 +55,7 @@ sub storage_migrate {
     my (undef, $name, $owner, undef, undef, undef, $format) =
         PVE::Storage::parse_volname($storecfg, $volid);
     my $scfg = PVE::Storage::storage_config($storecfg, $sid);
+    my $target_scfg = PVE::Storage::storage_config($storecfg, $targetsid);
     PVE::Storage::activate_volumes($storecfg, [$volid]);
 
     die "failed to determine owner of volume '$volid'\n" if !defined($owner);
@@ -40,95 +68,142 @@ sub storage_migrate {
     }
 
     my $with_snapshots = $opts->{snapshots} ? 1 : 0;
-    my $snapshot;
     my $migration_snapshot =
         PVE::Storage::storage_migrate_snapshot($storecfg, $sid, $with_snapshots);
-    if ($migration_snapshot) {
-        $snapshot = '__migration__';
-        $with_snapshots = 1;
+    my $source_snapshots;
+    if (
+        $scfg->{type} eq 'btrfs'
+        && $target_scfg->{type} eq 'btrfs'
+        && $migration_snapshot
+        && ($format eq 'raw' || $format eq 'subvol')
+    ) {
+        my $snapshot_info = PVE::Storage::volume_snapshot_info($storecfg, $volid);
+        $source_snapshots = [sort keys $snapshot_info->%*];
+        push $source_snapshots->@*, '__migration__';
     }
 
-    my @export_formats =
-        PVE::Storage::volume_export_formats($storecfg, $volid, $snapshot, undef, $with_snapshots);
-    die "no export formats for '$volid' - check storage plugin support!\n"
-        if !@export_formats;
+    my $transfer = sub {
+        my ($snapshot, $base_snapshot, $is_migration_snapshot, $transfer_with_snapshots, $index) = @_;
 
-    my $disk_import_opts = {
-        format => $format,
-        storage => $targetsid,
-        migration_snapshot => $migration_snapshot ? 1 : 0,
-        with_snapshots => $with_snapshots,
-        allow_rename => !$opts->{is_vmstate},
-        export_formats => join(",", @export_formats),
-        volname => $name,
-    };
-    $disk_import_opts->{snapshot} = $snapshot if $snapshot;
-    my $res = PVE::Tunnel::write_tunnel($tunnel, 600, 'disk-import', $disk_import_opts);
-    my $local = "/run/pve/$local_vmid.storage";
-    if (!$tunnel->{forwarded}->{$local}) {
-        PVE::Tunnel::forward_unix_socket($tunnel, $local, $res->{socket});
-    }
-    my $socket = IO::Socket::UNIX->new(Peer => $local, Type => SOCK_STREAM())
-        or die "failed to connect to websocket tunnel at $local\n";
-    # we won't be reading from the socket
-    shutdown($socket, 0);
-
-    my $disk_export_opts = {
-        snapshot => $snapshot,
-        migration_snapshot => $migration_snapshot,
-        with_snapshots => $with_snapshots,
-        ratelimit_bps => $bwlimit,
-        cmd => {
-            output => '>&' . fileno($socket),
-        },
-    };
-
-    eval {
-        PVE::Storage::volume_export_start(
-            $storecfg,
-            $volid,
-            $res->{format},
-            sub { $log->('info', shift) },
-            $disk_export_opts,
+        my @export_formats = PVE::Storage::volume_export_formats(
+            $storecfg, $volid, $snapshot, $base_snapshot, $transfer_with_snapshots,
         );
-    };
-    my $send_error = $@;
-    warn "$send_error\n" if $send_error;
+        die "no export formats for '$volid' - check storage plugin support!\n"
+            if !@export_formats;
 
-    # don't close the connection entirely otherwise the
-    # receiving end might not get all buffered data (and
-    # fails with 'connection reset by peer')
-    shutdown($socket, 1);
+        my $disk_import_opts = {
+            format => $format,
+            storage => $targetsid,
+            migration_snapshot => $is_migration_snapshot ? 1 : 0,
+            with_snapshots => $transfer_with_snapshots,
+            allow_rename => !$opts->{is_vmstate} && !defined($base_snapshot),
+            export_formats => join(",", @export_formats),
+            volname => $name,
+        };
+        $disk_import_opts->{snapshot} = $snapshot if defined($snapshot);
+        $disk_import_opts->{base_snapshot} = $base_snapshot if defined($base_snapshot);
+        $disk_import_opts->{source_snapshots} = $source_snapshots if defined($source_snapshots);
 
-    # wait for the remote process to finish
-    my $new_volid;
-    while ($res = PVE::Tunnel::write_tunnel($tunnel, 60, 'query-disk-import')) {
-        if ($res->{status} eq 'pending') {
-            if (my $msg = $res->{msg}) {
-                $log->('info', "disk-import: $msg\n");
+        my $res = PVE::Tunnel::write_tunnel($tunnel, 600, 'disk-import', $disk_import_opts);
+        my $local = "/run/pve/$local_vmid.storage." . sha256_hex("$volid.$index");
+        PVE::Tunnel::forward_unix_socket($tunnel, $local, $res->{socket});
+        my $socket = IO::Socket::UNIX->new(Peer => $local, Type => SOCK_STREAM())
+            or die "failed to connect to websocket tunnel at $local\n";
+        # we won't be reading from the socket
+        shutdown($socket, 0);
+
+        my $disk_export_opts = {
+            snapshot => $snapshot,
+            base_snapshot => $base_snapshot,
+            migration_snapshot => $is_migration_snapshot,
+            with_snapshots => $transfer_with_snapshots,
+            ratelimit_bps => $bwlimit,
+            cmd => {
+                output => '>&' . fileno($socket),
+            },
+        };
+
+        eval {
+            PVE::Storage::volume_export_start(
+                $storecfg,
+                $volid,
+                $res->{format},
+                sub { $log->('info', shift) },
+                $disk_export_opts,
+            );
+        };
+        my $send_error = $@;
+        warn "$send_error\n" if $send_error;
+
+        # don't close the connection entirely otherwise the receiving end may lose buffered data
+        shutdown($socket, 1);
+
+        my $new_volid;
+        while ($res = PVE::Tunnel::write_tunnel($tunnel, 60, 'query-disk-import')) {
+            if ($res->{status} eq 'pending') {
+                if (my $msg = $res->{msg}) {
+                    $log->('info', "disk-import: $msg\n");
+                } else {
+                    $log->('info', "waiting for disk import to finish..\n");
+                }
+            } elsif ($res->{status} eq 'complete') {
+                $new_volid = $res->{volid};
+                last;
             } else {
-                $log->('info', "waiting for disk import to finish..\n");
+                $log->('err', "unknown query-disk-import result: $res->{status}\n");
+                last;
             }
             sleep(1);
-        } elsif ($res->{status} eq 'complete') {
-            $new_volid = $res->{volid};
-            last;
-        } else {
-            $log->('err', "unknown query-disk-import result: $res->{status}\n");
-            last;
+        }
+
+        close($socket);
+        if ($is_migration_snapshot) {
+            eval { PVE::Storage::volume_snapshot_delete($storecfg, $volid, $snapshot, 0) };
+            warn "could not remove source snapshot: $@\n" if $@;
+        }
+        die $send_error if $send_error;
+        die "disk import failed - see log above\n" if !$new_volid;
+
+        my (undef, $new_name) = PVE::Storage::parse_volume_id($new_volid);
+        $name = $new_name;
+        return $new_volid;
+    };
+
+    if (
+        $scfg->{type} eq 'btrfs'
+        && $target_scfg->{type} eq 'btrfs'
+        && $migration_snapshot
+        && ($format eq 'raw' || $format eq 'subvol')
+    ) {
+        my $snapshot_info = PVE::Storage::volume_snapshot_info($storecfg, $volid);
+        my $snapshots = btrfs_migration_snapshot_plan($snapshot_info);
+        if (@$snapshots) {
+            my $new_volid;
+            my $index = 0;
+            for my $snapshot_transfer (@$snapshots) {
+                my $snapshot = $snapshot_transfer->{snapshot};
+                my $base_snapshot = $snapshot_transfer->{base_snapshot};
+                $log->(
+                    'info',
+                    "BTRFS migration snapshot sync '$volid' ("
+                        . (defined($base_snapshot) ? "$base_snapshot => " : 'full => ')
+                        . "$snapshot)",
+                );
+                $new_volid = $transfer->(
+                    $snapshot,
+                    $base_snapshot,
+                    $snapshot eq '__migration__',
+                    0,
+                    ++$index,
+                );
+            }
+            return $new_volid;
         }
     }
 
-    # now close the socket
-    close($socket);
-    if ($migration_snapshot) {
-        eval { PVE::Storage::volume_snapshot_delete($storecfg, $volid, $snapshot, 0) };
-        warn "could not remove source snapshot: $@\n" if $@;
-    }
-    die $send_error if $send_error;
-    die "disk import failed - see log above\n" if !$new_volid;
-
-    return $new_volid;
+    my $snapshot = $migration_snapshot ? '__migration__' : undef;
+    $with_snapshots = 1 if $migration_snapshot;
+    return $transfer->($snapshot, undef, $migration_snapshot, $with_snapshots, 1);
 }
 
 our $cmd_schema = {
@@ -180,6 +255,13 @@ our $cmd_schema = {
             pattern => qr/[a-z0-9_\-]{1,40}/i,
             optional => 1,
         },
+        base_snapshot => {
+            description => "Base snapshot for an incremental BTRFS stream",
+            type => 'string',
+            pattern => qr/[a-z0-9_\-]{1,40}/i,
+            maxLength => 40,
+            optional => 1,
+        },
         migration_snapshot => {
             type => 'boolean',
             optional => 1,
@@ -191,6 +273,15 @@ our $cmd_schema = {
             type => 'boolean',
             optional => 1,
             default => 0,
+        },
+        source_snapshots => {
+            description => 'Snapshot inventory of the source volume',
+            type => 'array',
+            items => {
+                type => 'string',
+                pattern => qr/[a-z0-9_\-]{1,40}/i,
+            },
+            optional => 1,
         },
         allow_rename => {
             description => "Choose a new volume ID if the requested "

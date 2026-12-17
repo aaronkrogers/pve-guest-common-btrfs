@@ -83,6 +83,79 @@ sub read_job_state {
     return extract_job_state($stateobj, $jobcfg);
 }
 
+sub read_vm_checkpoint {
+    my ($vmid) = @_;
+
+    my $stateobj = read_state();
+    return $stateobj->{$vmid}->{_checkpoint} // {};
+}
+
+sub write_vm_checkpoint {
+    my ($vmid, $checkpoint) = @_;
+
+    my $update = sub {
+        my $stateobj = read_state();
+        if (defined($checkpoint) && %$checkpoint) {
+            $stateobj->{$vmid}->{_checkpoint} = $checkpoint;
+        } else {
+            delete $stateobj->{$vmid}->{_checkpoint};
+            delete $stateobj->{$vmid}
+                if !$stateobj->{$vmid} || !%{ $stateobj->{$vmid} };
+        }
+        PVE::Tools::file_set_contents($state_path, encode_json($stateobj));
+    };
+
+    my $code = sub {
+        PVE::Tools::lock_file($state_lock, 10, $update);
+        die $@ if $@;
+    };
+
+    PVE::GuestHelpers::guest_migration_lock($vmid, undef, $code);
+}
+
+sub record_checkpoint_ack {
+    my ($jobcfg, $state, $generation) = @_;
+
+    $state->{checkpoint_ack} = $generation;
+    write_job_state($jobcfg, $state);
+}
+
+sub commit_vm_checkpoint_if_complete {
+    my ($vmid, $target_ids, $generation) = @_;
+
+    return undef if !scalar(@$target_ids);
+
+    my $committed;
+    my $update = sub {
+        my $stateobj = read_state();
+        my $vmstate = $stateobj->{$vmid} // {};
+        my $checkpoint = $vmstate->{_checkpoint};
+        return if !$checkpoint || !$checkpoint->{pending};
+        return if $checkpoint->{pending}->{generation} != $generation;
+
+        for my $tid (@$target_ids) {
+            my $jobstate = $vmstate->{$tid};
+            return if !$jobstate || ($jobstate->{checkpoint_ack} // 0) < $generation;
+        }
+
+        $committed = {
+            previous => $checkpoint->{committed},
+            current => $checkpoint->{pending},
+        };
+        $checkpoint->{committed} = delete $checkpoint->{pending};
+        PVE::Tools::file_set_contents($state_path, encode_json($stateobj));
+    };
+
+    my $code = sub {
+        PVE::Tools::lock_file($state_lock, 10, $update);
+        die $@ if $@;
+    };
+
+    PVE::GuestHelpers::guest_migration_lock($vmid, undef, $code);
+
+    return $committed;
+}
+
 # update state for a single job
 # pass $state = undef to delete the job state completely
 sub write_job_state {
@@ -223,7 +296,12 @@ sub purge_old_states {
         my $next_stateobj = {};
 
         foreach my $vmid (keys %$stateobj) {
+            # Keep the VM-wide checkpoint while any replication target is configured locally.
+            $next_stateobj->{$vmid}->{_checkpoint} = $stateobj->{$vmid}->{_checkpoint}
+                if $used_tids->{$vmid} && $stateobj->{$vmid}->{_checkpoint};
+
             foreach my $tid (keys %{ $stateobj->{$vmid} }) {
+                next if $tid eq '_checkpoint';
                 $next_stateobj->{$vmid}->{$tid} = $stateobj->{$vmid}->{$tid}
                     if $used_tids->{$vmid}->{$tid};
             }

@@ -1,8 +1,8 @@
 
 all:
 
-.PHONY: check abstract-config config-identity config-reservation firewall-config guest-id guest-identity hookscript storage-tunnel vnet-access
-check: abstract-config config-identity config-reservation firewall-config guest-id guest-identity hookscript storage-tunnel vnet-access
+.PHONY: check abstract-config config-identity config-reservation firewall-config guest-id guest-identity hookscript replication-checkpoint storage-tunnel vnet-access
+check: abstract-config config-identity config-reservation firewall-config guest-id guest-identity hookscript replication-checkpoint storage-tunnel vnet-access
 
 abstract-config: abstract-config-tests.pl
 	perl -I.. ./abstract-config-tests.pl
@@ -24,6 +24,9 @@ guest-identity: guest-identity-tests.pl
 
 hookscript: hookscript-tests.pl
 	perl -I.. ./hookscript-tests.pl
+
+replication-checkpoint: replication-checkpoint-tests.pl
+	perl -I.. ./replication-checkpoint-tests.pl
 
 storage-tunnel: storage-tunnel-tests.pl
 	perl -I.. ./storage-tunnel-tests.pl
